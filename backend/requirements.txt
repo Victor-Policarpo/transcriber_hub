@@ -1,0 +1,14 @@
+fastapi==0.115.6
+uvicorn[standard]==0.34.0
+python-multipart==0.0.20
+psycopg[binary]==3.2.4
+yt-dlp>=2025.1.15
+youtube-transcript-api>=0.6.3
+faster-whisper>=1.1.1
+langchain>=0.3.20
+langchain-core>=0.3.45
+langchain-text-splitters>=0.3.6
+langchain-google-genai>=2.1.0
+langchain-groq>=0.3.1
+fpdf2>=2.8.2
+markdown>=3.7
