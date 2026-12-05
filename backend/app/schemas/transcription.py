@@ -31,6 +31,8 @@ class JobStatus(str, Enum):
     ingesting = "ingesting"
     transcribing = "transcribing"
     refining = "refining"
+    cancelling = "cancelling"
+    cancelled = "cancelled"
     done = "done"
     error = "error"
 

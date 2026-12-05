@@ -9,6 +9,7 @@ from psycopg.rows import DictRow, dict_row
 from psycopg.types.json import Jsonb
 
 from app.core.config import DATABASE_URL
+from app.schemas.transcription import JobState
 
 
 def _connect() -> psycopg.Connection[Any]:
@@ -60,6 +61,50 @@ def init_db() -> None:
                 )
             )
             """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS transcription_jobs (
+                id UUID PRIMARY KEY,
+                title VARCHAR(255) NOT NULL,
+                status VARCHAR(20) NOT NULL,
+                progress INTEGER NOT NULL DEFAULT 0,
+                message TEXT NOT NULL,
+                transcription_id UUID REFERENCES transcriptions(id) ON DELETE SET NULL,
+                error TEXT,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+            """
+        )
+
+
+def upsert_job(job: JobState) -> None:
+    """Persist queue state separately; unfinished jobs are not transcriptions."""
+    with _connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO transcription_jobs (
+                id, title, status, progress, message, transcription_id, error
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s)
+            ON CONFLICT (id) DO UPDATE SET
+                title = EXCLUDED.title,
+                status = EXCLUDED.status,
+                progress = EXCLUDED.progress,
+                message = EXCLUDED.message,
+                transcription_id = EXCLUDED.transcription_id,
+                error = EXCLUDED.error,
+                updated_at = NOW()
+            """,
+            (
+                job.job_id,
+                job.title[:255],
+                job.status.value.upper(),
+                job.progress,
+                job.message,
+                job.transcription_id,
+                job.error,
+            ),
         )
 
 

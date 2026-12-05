@@ -4,3 +4,8 @@ backend/.venv/
 backend/temp/
 __pycache__/
 **/__pycache__/
+frontend/node_modules/
+frontend/dist/
+frontend/*.log
+backend/*.log
+vscode/
