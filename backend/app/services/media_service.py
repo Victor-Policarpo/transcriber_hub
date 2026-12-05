@@ -1,7 +1,10 @@
 from dataclasses import dataclass
+import logging
 from pathlib import Path
 import re
 import subprocess
+from threading import Event
+from time import perf_counter, sleep
 from typing import Any
 
 from youtube_transcript_api import YouTubeTranscriptApi
@@ -9,6 +12,9 @@ import yt_dlp
 
 from app.core.config import TEMP_DIR
 from app.schemas.transcription import SourceType
+from app.services.cancellation import JobCancelled, raise_if_cancelled
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -58,12 +64,100 @@ def _transcript_text(video_id: str, preferred_lang: str | None) -> tuple[str, st
         return None
 
 
+def _run_cancellable(
+    command: list[str],
+    cancel_event: Event | None,
+    *,
+    job_id: str,
+    stage: str,
+) -> subprocess.CompletedProcess[str]:
+    raise_if_cancelled(cancel_event)
+    started = perf_counter()
+    status = "completed"
+    process = subprocess.Popen(
+        command,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        while process.poll() is None:
+            if cancel_event is not None and cancel_event.is_set():
+                process.terminate()
+                try:
+                    process.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+                process.communicate()
+                raise JobCancelled("Transcrição cancelada durante extração de mídia")
+            sleep(0.1)
+
+        stdout, stderr = process.communicate()
+        raise_if_cancelled(cancel_event)
+        result = subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
+        if process.returncode:
+            raise subprocess.CalledProcessError(
+                process.returncode,
+                command,
+                output=stdout,
+                stderr=stderr,
+            )
+        return result
+    except JobCancelled:
+        status = "cancelled"
+        raise
+    except Exception:
+        status = "error"
+        raise
+    finally:
+        logger.info(
+            "job=%s stage=%s elapsed_seconds=%.2f status=%s",
+            job_id,
+            stage,
+            perf_counter() - started,
+            status,
+        )
+
+
+def _extract_wav(source: Path, wav_path: Path, job_id: str, cancel_event: Event | None) -> None:
+    try:
+        _run_cancellable(
+            [
+                "ffmpeg",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-i",
+                str(source),
+                "-vn",
+                "-ar",
+                "16000",
+                "-ac",
+                "1",
+                "-c:a",
+                "pcm_s16le",
+                str(wav_path),
+            ],
+            cancel_event,
+            job_id=job_id,
+            stage="ffmpeg_extraction",
+        )
+    except subprocess.CalledProcessError as exc:
+        detail = (exc.stderr or "").strip().splitlines()[-1:]
+        msg = detail[0] if detail else "erro desconhecido no ffmpeg"
+        raise RuntimeError(f"Falha ao converter mídia com ffmpeg: {msg}") from exc
+
+
 def ingest_youtube(
     url: str,
     job_id: str,
     force_whisper: bool = False,
     preferred_lang: str | None = None,
+    cancel_event: Event | None = None,
 ) -> MediaIngestResult:
+    raise_if_cancelled(cancel_event)
     video_id = _video_id(url)
     TEMP_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -76,6 +170,7 @@ def ingest_youtube(
 
     with yt_dlp.YoutubeDL(info_opts) as ydl:  # type: ignore[arg-type]
         info: dict[str, Any] = ydl.extract_info(url, download=False) or {} # type: ignore[arg-type]
+    raise_if_cancelled(cancel_event)
 
     title = str(info.get("title") or video_id)
     raw_duration = info.get("duration")
@@ -83,6 +178,7 @@ def ingest_youtube(
 
     if not force_whisper:
         transcript = _transcript_text(video_id, preferred_lang)
+        raise_if_cancelled(cancel_event)
         if transcript:
             text, language = transcript
             return MediaIngestResult(
@@ -96,27 +192,28 @@ def ingest_youtube(
             )
 
     wav_path = TEMP_DIR / f"{job_id}.wav"
+    source_template = str(TEMP_DIR / f"{job_id}.%(ext)s")
+
+    def check_download_cancel(_progress: dict[str, Any]) -> None:
+        raise_if_cancelled(cancel_event)
+
     download_opts: dict[str, Any] = {
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
         "format": "bestaudio/best",
-        "outtmpl": str(TEMP_DIR / f"{job_id}.%(ext)s"),
-        "postprocessors": [
-            {
-                "key": "FFmpegExtractAudio",
-                "preferredcodec": "wav",
-                "preferredquality": "0",
-            }
-        ],
-        "postprocessor_args": ["-ar", "16000", "-ac", "1"],
+        "outtmpl": source_template,
+        "progress_hooks": [check_download_cancel],
     }
 
     with yt_dlp.YoutubeDL(download_opts) as ydl:  # type: ignore[arg-type]
         ydl.download([url])
+    raise_if_cancelled(cancel_event)
 
-    if not wav_path.exists():
-        raise FileNotFoundError(f"Falha ao extrair áudio WAV do YouTube para o job {job_id}.")
+    downloaded_media = [path for path in TEMP_DIR.glob(f"{job_id}.*") if path != wav_path]
+    if not downloaded_media:
+        raise FileNotFoundError(f"Falha ao baixar mídia do YouTube para o job {job_id}.")
+    _extract_wav(downloaded_media[0], wav_path, job_id, cancel_event)
 
     return MediaIngestResult(
         title=title,
@@ -129,37 +226,18 @@ def ingest_youtube(
     )
 
 
-def ingest_local_file(uploaded_path: Path, original_filename: str, job_id: str) -> MediaIngestResult:
+def ingest_local_file(
+    uploaded_path: Path,
+    original_filename: str,
+    job_id: str,
+    cancel_event: Event | None = None,
+) -> MediaIngestResult:
     TEMP_DIR.mkdir(parents=True, exist_ok=True)
     wav_path = TEMP_DIR / f"{job_id}_clean.wav"
+    _extract_wav(uploaded_path, wav_path, job_id, cancel_event)
 
     try:
-        subprocess.run(
-            [
-                "ffmpeg",
-                "-y",
-                "-i",
-                str(uploaded_path),
-                "-vn",
-                "-ar",
-                "16000",
-                "-ac",
-                "1",
-                "-c:a",
-                "pcm_s16le",
-                str(wav_path),
-            ],
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-    except subprocess.CalledProcessError as exc:
-        detail = (exc.stderr or "").strip().splitlines()[-1:]
-        msg = detail[0] if detail else "erro desconhecido no ffmpeg"
-        raise RuntimeError(f"Falha ao converter mídia local com ffmpeg: {msg}") from exc
-
-    try:
-        probe = subprocess.run(
+        probe = _run_cancellable(
             [
                 "ffprobe",
                 "-v",
@@ -170,9 +248,9 @@ def ingest_local_file(uploaded_path: Path, original_filename: str, job_id: str) 
                 "default=noprint_wrappers=1:nokey=1",
                 str(wav_path),
             ],
-            check=True,
-            capture_output=True,
-            text=True,
+            cancel_event,
+            job_id=job_id,
+            stage="ffprobe",
         )
         raw_duration = probe.stdout.strip()
         duration = int(float(raw_duration)) if raw_duration else None
