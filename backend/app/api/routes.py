@@ -30,11 +30,15 @@ async def submit_files(background: BackgroundTasks, files: list[UploadFile] = Fi
         uploaded_path = TEMP_DIR / f"{job_id}_upload{Path(upload.filename or 'media').suffix}"
         try:
             uploaded_path.write_bytes(await upload.read())
-            job = JobState(job_id=job_id, title=upload.filename or "Arquivo local",
-                           status=job_manager.JobStatus.queued, progress=0, message="Na fila")
-            job_manager.JOBS[job_id] = job
-            background.add_task(job_manager._process_file, job_id, uploaded_path,
-                                upload.filename or "Arquivo local", preset, provider, keywords)
+            job = job_manager.enqueue_file(
+                background,
+                uploaded_path,
+                upload.filename or "Arquivo local",
+                preset,
+                provider,
+                keywords,
+                job_id=job_id,
+            )
             jobs.append(job)
         except Exception:
             uploaded_path.unlink(missing_ok=True)
@@ -48,6 +52,16 @@ async def submit_files(background: BackgroundTasks, files: list[UploadFile] = Fi
 async def jobs_stream() -> StreamingResponse:
     return StreamingResponse(job_manager.stream_jobs_sse(), media_type="text/event-stream",
                              headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+@router.post("/jobs/{job_id}/cancel", response_model=JobState)
+def cancel_job(job_id: str) -> JobState:
+    try:
+        return job_manager.cancel_job(job_id)
+    except job_manager.JobNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Job não encontrado") from exc
+    except job_manager.JobNotCancellableError as exc:
+        raise HTTPException(status_code=409, detail="Job já está cancelando ou foi concluído") from exc
 
 
 @router.get("/transcriptions", response_model=list[TranscriptionSummary])
