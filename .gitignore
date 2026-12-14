@@ -9,3 +9,5 @@ frontend/dist/
 frontend/*.log
 backend/*.log
 vscode/
+*.bat
+icon.ico
